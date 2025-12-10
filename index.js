@@ -20,9 +20,7 @@ const app = express();
 // LINE 官方規定：要用 middleware 解析 body
 app.post("/callback", line.middleware(config), async (req, res) => {
   try {
-    const results = await Promise.all(
-      req.body.events.map(handleEvent)
-    );
+    const results = await Promise.all(req.body.events.map(handleEvent));
     res.json(results);
   } catch (err) {
     console.error("Webhook error:", err);
@@ -30,64 +28,174 @@ app.post("/callback", line.middleware(config), async (req, res) => {
   }
 });
 
-// 處理每一個 event
+/**
+ * 主 event 處理函式
+ */
 async function handleEvent(event) {
-  if (
-    event.type !== "message" ||
-    event.message.type !== "text"
-  ) {
+  // ① 處理 postback（按 Flex 按鈕）
+  if (event.type === "postback") {
+    const data = event.postback.data || "";
+
+    // 綁定學生帳號
+    if (data.startsWith("bind_student=")) {
+      const lineUserId = data.replace("bind_student=", "");
+
+      try {
+        // 先看看有沒有這個學生
+        const { data: exists, error: selectError } = await supabase
+          .from("students")
+          .select("id")
+          .eq("line_user_id", lineUserId);
+
+        if (selectError) {
+          console.error("檢查學生是否存在時出錯:", selectError);
+        }
+
+        if (!exists || exists.length === 0) {
+          // 沒有就新增一筆 （只寫 line_user_id，其他欄位你之後再補）
+          const { error: insertError } = await supabase
+            .from("students")
+            .insert({ line_user_id: lineUserId });
+
+          if (insertError) {
+            console.error("插入學生資料失敗:", insertError);
+            return client.replyMessage(event.replyToken, {
+              type: "text",
+              text: "綁定失敗，請稍後再試或聯絡老師。",
+            });
+          }
+        }
+
+        // 綁定成功
+        return client.replyMessage(event.replyToken, {
+          type: "text",
+          text: "✅ 綁定成功！現在可以輸入「看學習報告」查看你的學習分析。",
+        });
+      } catch (e) {
+        console.error("綁定學生帳號時發生例外:", e);
+        return client.replyMessage(event.replyToken, {
+          type: "text",
+          text: "綁定時發生錯誤，請稍後再試。",
+        });
+      }
+    }
+
+    // 目前沒有其它 postback，就忽略
+    return Promise.resolve(null);
+  }
+
+  // ② 處理文字訊息
+  if (event.type !== "message" || event.message.type !== "text") {
     return Promise.resolve(null);
   }
 
   const text = event.message.text.trim();
-
-  if (text !== "看學習報告") {
-    // 其它訊息先回個簡單提示
-    return client.replyMessage(event.replyToken, {
-      type: "text",
-      text: "輸入「看學習報告」，我會幫你分析最近的弱點喔！",
-    });
-  }
-
   const lineUserId = event.source.userId;
 
-  // 1️⃣ 用 line_user_id 找 student_id
+  // 先檢查這個 user 是否已綁定學生帳號
   const { data: student, error: studentError } = await supabase
     .from("students")
     .select("id")
     .eq("line_user_id", lineUserId)
     .single();
 
-  if (studentError || !student) {
-    console.error("找不到學生資料:", studentError);
-    return client.replyMessage(event.replyToken, {
-      type: "text",
-      text: "找不到你的學生資料，請先跟老師完成學生帳號綁定。",
-    });
+  // 沒有綁定 → 回傳「綁定用的 Flex」
+  if (!student) {
+    if (studentError) {
+      console.error("找學生資料出錯:", studentError);
+    }
+    const bindFlex = buildBindFlex(lineUserId);
+    return client.replyMessage(event.replyToken, bindFlex);
   }
 
-  const studentId = student.id;
+  // 已經綁定 → 處理指令
+  if (text === "看學習報告") {
+    return replyWeakReport(event, student.id);
+  }
 
-  // 2️⃣ 呼叫 Vercel 上的弱點分析 API
-  const weakRes = await fetch(
-    `${BASE_URL}/api/student/${studentId}/weak-points`,
-    { cache: "no-store" }
-  );
-  const weak = await weakRes.json();
-
-  // 3️⃣ 呼叫產圖 API（折線 + 雷達）
-  const chartsRes = await fetch(
-    `${BASE_URL}/api/student/${studentId}/weak-points-charts`,
-    { cache: "no-store" }
-  );
-  const charts = await chartsRes.json();
-
-  const flex = buildWeakReportFlex(weak, charts);
-
-  return client.replyMessage(event.replyToken, flex);
+  // 其他文字先回提示
+  return client.replyMessage(event.replyToken, {
+    type: "text",
+    text: "輸入「看學習報告」，我會幫你分析最近的弱點喔！",
+  });
 }
 
-// ---- 建立 Flex Message 的函式 ----
+/**
+ * 回覆弱點分析報告（呼叫 Vercel API + 圖表 API）
+ */
+async function replyWeakReport(event, studentId) {
+  try {
+    // 1️⃣ 呼叫 Vercel 上的弱點分析 API
+    const weakRes = await fetch(
+      `${BASE_URL}/api/student/${studentId}/weak-points`,
+      { cache: "no-store" }
+    );
+    const weak = await weakRes.json();
+
+    // 2️⃣ 呼叫產圖 API（折線 + 雷達）
+    const chartsRes = await fetch(
+      `${BASE_URL}/api/student/${studentId}/weak-points-charts`,
+      { cache: "no-store" }
+    );
+    const charts = await chartsRes.json();
+
+    const flex = buildWeakReportFlex(weak, charts);
+    return client.replyMessage(event.replyToken, flex);
+  } catch (e) {
+    console.error("回覆弱點分析時出錯:", e);
+    return client.replyMessage(event.replyToken, {
+      type: "text",
+      text: "取得學習報告時發生錯誤，請稍後再試。",
+    });
+  }
+}
+
+/**
+ * 建立「綁定學生帳號」的 Flex
+ */
+function buildBindFlex(lineUserId) {
+  return {
+    type: "flex",
+    altText: "學生帳號綁定",
+    contents: {
+      type: "bubble",
+      size: "mega",
+      body: {
+        type: "box",
+        layout: "vertical",
+        spacing: "lg",
+        contents: [
+          {
+            type: "text",
+            text: "📘 綁定學生帳號",
+            weight: "bold",
+            size: "lg",
+          },
+          {
+            type: "text",
+            text: "第一次使用學習報告系統，需要先綁定你的學生帳號。\n請點下面的按鈕完成綁定。",
+            wrap: true,
+            size: "sm",
+          },
+          {
+            type: "button",
+            style: "primary",
+            color: "#3b82f6",
+            action: {
+              type: "postback",
+              label: "✅ 立即綁定",
+              data: `bind_student=${lineUserId}`,
+            },
+          },
+        ],
+      },
+    },
+  };
+}
+
+/**
+ * 建立弱點分析報告 Flex
+ */
 function buildWeakReportFlex(weak, charts) {
   const nodes = (weak.weak_nodes || []).slice(0, 3);
   const skills = (weak.weak_skills || []).slice(0, 3);
@@ -208,19 +316,19 @@ function buildWeakReportFlex(weak, charts) {
       },
       footer: {
         type: "box",
-          layout: "vertical",
-          contents: [
-            {
-              type: "button",
-              style: "primary",
-              color: "#0f766e",
-              action: {
-                type: "uri",
-                label: "開始補強練習",
-                uri: `${BASE_URL}/practice/weak-nodes`, // 之後你可以改成真正的補強頁
-              },
+        layout: "vertical",
+        contents: [
+          {
+            type: "button",
+            style: "primary",
+            color: "#0f766e",
+            action: {
+              type: "uri",
+              label: "開始補強練習",
+              uri: `${BASE_URL}/practice/weak-nodes`, // 之後你可以改成真正的補強頁
             },
-          ],
+          },
+        ],
       },
     },
   };
